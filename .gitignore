@@ -8,7 +8,9 @@ build_cache/
 # Local data: generated manifests (transcripts / answer keys), settings and DB.
 # Never publish copyrighted material or local state.
 data/
+library/
 audit/
+.env
 
 # Python caches
 __pycache__/

@@ -1,0 +1,21 @@
+services:
+  english-file-player:
+    build:
+      context: .
+      dockerfile: Dockerfile
+    container_name: english-file-player
+    restart: unless-stopped
+    ports:
+      - "${EF_PORT:-8765}:${EF_PORT:-8765}"
+    environment:
+      EF_HOST: ${EF_HOST:-0.0.0.0}
+      EF_PORT: ${EF_PORT:-8765}
+      EF_DATA_DIR: /data
+      EF_SOURCE_ROOT: /library
+      EF_ADMIN_PIN: ${EF_ADMIN_PIN:-}
+      EF_ALLOW_REMOTE_SETUP: ${EF_ALLOW_REMOTE_SETUP:-0}
+    volumes:
+      # Persistent app data: SQLite DB, settings, manifests, backups
+      - ${EF_DATA_HOST_DIR:-./data}:/data
+      # Read-only English File 5th Edition library folder
+      - ${EF_LIBRARY_HOST_DIR:-./library}:/library:ro
