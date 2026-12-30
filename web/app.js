@@ -8,6 +8,7 @@ import { createLevelSearch } from "./level_search.js";
 import { createVocabulary } from "./vocabulary.js";
 import { createLessonPlan } from "./lesson_plan.js";
 import { createLiveLesson } from "./live_lesson.js";
+import { openPronunciationModal } from "./pronunciation.js";
 
 /* English File local player — Gate 4B front-end.
  *
@@ -3760,6 +3761,10 @@ function wireEvents() {
       : null, status);
   vocabulary = createVocabulary($("vocabulary-modal"), status);
   on($("vocabulary-btn"), "click", () => vocabulary.open(window.getSelection()?.toString()));
+  on($("speak-pin-btn"), "click", () => {
+    const selected = String(window.getSelection()?.toString() || "").trim();
+    startPinPlacement("speak", selected, "Speak");
+  });
   const studyActions = {
     status,
     printedPage: pdfToBookPage,

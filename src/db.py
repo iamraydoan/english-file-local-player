@@ -162,6 +162,27 @@ CREATE TABLE IF NOT EXISTS bookmarks (
     note       TEXT NOT NULL DEFAULT '',
     created_at TEXT NOT NULL
 );
+
+CREATE TABLE IF NOT EXISTS pronunciation_attempts (
+    id                 INTEGER PRIMARY KEY AUTOINCREMENT,
+    profile_id         TEXT NOT NULL DEFAULT 'default',
+    level_id           TEXT NOT NULL,
+    book               TEXT NOT NULL,
+    page               INTEGER NOT NULL,
+    pin_id             INTEGER,
+    reference_text     TEXT NOT NULL,
+    transcript         TEXT NOT NULL DEFAULT '',
+    language           TEXT NOT NULL DEFAULT 'en-GB',
+    overall_score      REAL NOT NULL DEFAULT 0,
+    accuracy_score     REAL NOT NULL DEFAULT 0,
+    fluency_score      REAL NOT NULL DEFAULT 0,
+    completeness_score REAL NOT NULL DEFAULT 0,
+    prosody_score      REAL,
+    word_details_json  TEXT NOT NULL DEFAULT '[]',
+    provider           TEXT NOT NULL DEFAULT 'azure',
+    duration_ms        INTEGER NOT NULL DEFAULT 0,
+    created_at         TEXT NOT NULL
+);
 """
 
 _INDEXES = """
@@ -173,6 +194,8 @@ CREATE INDEX IF NOT EXISTS idx_pins_profile_page
     ON pins(profile_id, level_id, book, page);
 CREATE INDEX IF NOT EXISTS idx_textboxes_profile_page
     ON text_boxes(profile_id, level_id, book, page);
+CREATE INDEX IF NOT EXISTS idx_pronunciation_profile_page
+    ON pronunciation_attempts(profile_id, level_id, book, page, created_at DESC);
 CREATE INDEX IF NOT EXISTS idx_bookmarks_profile
     ON bookmarks(profile_id, level_id, book, page);
 """
@@ -1184,19 +1207,27 @@ def delete_pin(pin_id, profile_id: str = DEFAULT_PROFILE_ID):
     return cur.rowcount > 0
 
 
-def update_pin(pin_id, x, y, profile_id: str = DEFAULT_PROFILE_ID):
-    """Move a pin; coordinates are clamped to the page ([0..1])."""
+def update_pin(pin_id, x=None, y=None, profile_id: str = DEFAULT_PROFILE_ID,
+               media_id: str | None = None, label: str | None = None):
+    """Move a pin or update its media_id/label; coordinates are clamped to [0..1]."""
     profile_id = _norm_profile(profile_id)
     with _LOCK:
         conn = _conn()
-        cur = conn.execute(
-            "UPDATE pins SET x=?, y=? WHERE id=? AND profile_id=?",
-            (min(1.0, max(0.0, float(x))), min(1.0, max(0.0, float(y))),
-             int(pin_id), profile_id),
+        row = conn.execute(
+            "SELECT * FROM pins WHERE id=? AND profile_id=?",
+            (int(pin_id), profile_id),
+        ).fetchone()
+        if row is None:
+            return None
+        new_x = float(row["x"]) if x is None else min(1.0, max(0.0, float(x)))
+        new_y = float(row["y"]) if y is None else min(1.0, max(0.0, float(y)))
+        new_media_id = row["media_id"] if media_id is None else str(media_id)
+        new_label = row["label"] if label is None else label
+        conn.execute(
+            "UPDATE pins SET x=?, y=?, media_id=?, label=? WHERE id=? AND profile_id=?",
+            (new_x, new_y, new_media_id, new_label, int(pin_id), profile_id),
         )
         conn.commit()
-        if cur.rowcount == 0:
-            return None
         row = conn.execute("SELECT * FROM pins WHERE id=?", (int(pin_id),)).fetchone()
     return _pin_dict(row)
 
@@ -1411,3 +1442,125 @@ def delete_bookmark(bookmark_id, profile_id: str = DEFAULT_PROFILE_ID) -> bool:
         )
         conn.commit()
     return cur.rowcount > 0
+
+
+# ---------------------------------------------------------------------------
+# pronunciation attempts
+# ---------------------------------------------------------------------------
+def _pronunciation_attempt_dict(row) -> dict:
+    try:
+        words = json.loads(row["word_details_json"] or "[]")
+    except (ValueError, TypeError):
+        words = []
+    return {
+        "id": int(row["id"]),
+        "profile_id": row["profile_id"],
+        "level_id": row["level_id"],
+        "book": row["book"],
+        "page": int(row["page"]),
+        "pin_id": int(row["pin_id"]) if row["pin_id"] is not None else None,
+        "reference_text": row["reference_text"],
+        "transcript": row["transcript"],
+        "language": row["language"],
+        "overall_score": float(row["overall_score"]),
+        "accuracy_score": float(row["accuracy_score"]),
+        "fluency_score": float(row["fluency_score"]),
+        "completeness_score": float(row["completeness_score"]),
+        "prosody_score": float(row["prosody_score"]) if row["prosody_score"] is not None else None,
+        "words": words,
+        "provider": row["provider"],
+        "duration_ms": int(row["duration_ms"] or 0),
+        "created_at": row["created_at"],
+    }
+
+
+def create_pronunciation_attempt(
+    profile_id: str,
+    level_id: str,
+    book: str,
+    page: int,
+    reference_text: str,
+    transcript: str = "",
+    language: str = "en-GB",
+    overall_score: float = 0.0,
+    accuracy_score: float = 0.0,
+    fluency_score: float = 0.0,
+    completeness_score: float = 0.0,
+    prosody_score: float | None = None,
+    words: list | None = None,
+    provider: str = "azure",
+    duration_ms: int = 0,
+    pin_id: int | None = None,
+) -> dict:
+    profile_id = _norm_profile(profile_id)
+    created_at = _now()
+    words_json = json.dumps(words or [], ensure_ascii=False)
+    with _profile_write(profile_id) as conn:
+        cur = conn.execute(
+            """
+            INSERT INTO pronunciation_attempts(
+                profile_id, level_id, book, page, pin_id,
+                reference_text, transcript, language,
+                overall_score, accuracy_score, fluency_score, completeness_score, prosody_score,
+                word_details_json, provider, duration_ms, created_at
+            )
+            VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            """,
+            (
+                profile_id,
+                level_id,
+                book,
+                int(page),
+                int(pin_id) if pin_id is not None else None,
+                reference_text,
+                transcript or "",
+                language or "en-GB",
+                float(overall_score),
+                float(accuracy_score),
+                float(fluency_score),
+                float(completeness_score),
+                float(prosody_score) if prosody_score is not None else None,
+                words_json,
+                provider or "azure",
+                int(duration_ms or 0),
+                created_at,
+            ),
+        )
+        conn.commit()
+        row = conn.execute(
+            "SELECT * FROM pronunciation_attempts WHERE id=?", (cur.lastrowid,)
+        ).fetchone()
+    return _pronunciation_attempt_dict(row)
+
+
+def list_pronunciation_attempts(
+    profile_id: str = DEFAULT_PROFILE_ID,
+    level_id: str | None = None,
+    book: str | None = None,
+    page: int | None = None,
+    limit: int = 50,
+) -> list[dict]:
+    profile_id = _norm_profile(profile_id)
+    clauses = ["profile_id=?"]
+    params: list = [profile_id]
+    if level_id:
+        clauses.append("level_id=?")
+        params.append(level_id)
+    if book:
+        clauses.append("book=?")
+        params.append(book)
+    if page is not None:
+        clauses.append("page=?")
+        params.append(int(page))
+    safe_limit = max(1, min(200, int(limit)))
+    params.append(safe_limit)
+    sql = (
+        "SELECT * FROM pronunciation_attempts WHERE "
+        + " AND ".join(clauses)
+        + " ORDER BY id DESC LIMIT ?"
+    )
+    with _LOCK:
+        conn = _conn()
+        rows = conn.execute(sql, params).fetchall()
+    return [_pronunciation_attempt_dict(r) for r in rows]
+

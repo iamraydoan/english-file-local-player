@@ -3,3 +3,4 @@ Pillow>=10.1
 fastapi>=0.110
 starlette>=1.10.0
 uvicorn[standard]>=0.29
+pronunciada>=2.0.0

@@ -12,6 +12,11 @@ services:
       EF_SOURCE_ROOT: /library
       EF_ADMIN_PIN: ${EF_ADMIN_PIN:-}
       EF_ALLOW_REMOTE_SETUP: ${EF_ALLOW_REMOTE_SETUP:-0}
+      EF_PRONUNCIATION_PROVIDER: ${EF_PRONUNCIATION_PROVIDER:-azure}
+      EF_AZURE_SPEECH_KEY: ${EF_AZURE_SPEECH_KEY:-}
+      EF_AZURE_SPEECH_REGION: ${EF_AZURE_SPEECH_REGION:-}
+      EF_AZURE_SPEECH_LANGUAGE: ${EF_AZURE_SPEECH_LANGUAGE:-en-GB}
+      XDG_CACHE_HOME: /data/.cache
     volumes:
       # Persistent app data: SQLite DB, settings, manifests, backups
       - ${EF_DATA_HOST_DIR:-./data}:/data

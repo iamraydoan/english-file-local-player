@@ -54,7 +54,7 @@ try:  # works with `python -m uvicorn src.server:app`
         set_teacher_lock,
     )
     from .textutil import clean_readable_text
-    from . import book_search, db, pdf_renderer
+    from . import book_search, db, pdf_renderer, pronunciation
 except ImportError:  # pragma: no cover - fallback for direct execution
     from config import (  # type: ignore
         APP_VERSION,
@@ -79,6 +79,7 @@ except ImportError:  # pragma: no cover - fallback for direct execution
     import db  # type: ignore
     import book_search
     import pdf_renderer  # type: ignore
+    import pronunciation  # type: ignore
 
 PROJECT_ROOT = Path(__file__).resolve().parent.parent
 WEB_DIR = PROJECT_ROOT / "web"
@@ -89,7 +90,7 @@ STATE_DB_PATH = Path(_override_db) if _override_db else (DATA_DIR / "user_state.
 
 MEDIA_TYPES = {"mp3": "audio/mpeg", "mp4": "video/mp4", "vtt": "text/vtt"}
 BOOK_KEYS = ("sb", "wb", "tg")
-MEDIA_KINDS = ("audio", "video", "jump")
+MEDIA_KINDS = ("audio", "video", "jump", "speak")
 
 # Open the state database and migrate any Gate 3 offsets once at import time.
 db.connect(STATE_DB_PATH)
@@ -1036,7 +1037,7 @@ def post_pin(body: PinBody, request: Request) -> dict:
     if body.media_type not in MEDIA_KINDS:
         raise HTTPException(
             status_code=400,
-            detail="media_type must be 'audio', 'video' or 'jump'",
+            detail="media_type must be 'audio', 'video', 'jump' or 'speak'",
         )
     profile_id = get_profile_id(request)
     x = min(1.0, max(0.0, float(body.x)))
@@ -1062,15 +1063,24 @@ def delete_pin(pin_id: int, request: Request) -> dict:
 
 
 class PinMoveBody(BaseModel):
-    x: float
-    y: float
+    x: float | None = None
+    y: float | None = None
+    media_id: str | None = None
+    label: str | None = None
 
 
 @app.put("/api/pins/{pin_id}")
 def move_pin(pin_id: int, body: PinMoveBody, request: Request) -> dict:
-    """Drag a pin to a new page-relative position (Gate 6B #5)."""
+    """Drag a pin to a new page-relative position or update its text/label."""
     profile_id = get_profile_id(request)
-    updated = db.update_pin(pin_id, body.x, body.y, profile_id=profile_id)
+    updated = db.update_pin(
+        pin_id,
+        x=body.x,
+        y=body.y,
+        profile_id=profile_id,
+        media_id=body.media_id,
+        label=body.label,
+    )
     if updated is None:
         raise HTTPException(status_code=404, detail="pin not found")
     return updated
@@ -1762,3 +1772,96 @@ def media(rel_path: str) -> FileResponse:
         media_type=MEDIA_TYPES[ext],
         headers={"Cache-Control": "private, max-age=3600"},
     )
+
+
+# ---------------------------------------------------------------------------
+# Pronunciation assessment (Azure Speech + SQLite attempt history)
+# ---------------------------------------------------------------------------
+class PronunciationAssessBody(BaseModel):
+    level_id: str
+    book: str
+    page: int
+    reference_text: str
+    audio_base64: str
+    language: str | None = None
+    provider: str | None = None
+    pin_id: int | None = None
+    duration_ms: int = 0
+
+
+@app.get("/api/pronunciation/status")
+def pronunciation_status() -> dict:
+    return pronunciation.get_provider_config()
+
+
+@app.post("/api/pronunciation/assess")
+def pronunciation_assess(body: PronunciationAssessBody, request: Request) -> dict:
+    import base64
+
+    _validate_target(body.level_id, body.book)
+    ref = (body.reference_text or "").strip()
+    if not ref:
+        raise HTTPException(status_code=400, detail="reference_text is required")
+    try:
+        wav_bytes = base64.b64decode(body.audio_base64, validate=True)
+    except (ValueError, TypeError) as exc:
+        raise HTTPException(status_code=400, detail="Invalid base64 audio payload") from exc
+    if not wav_bytes:
+        raise HTTPException(status_code=400, detail="Audio payload is empty")
+
+    try:
+        result = pronunciation.assess_pronunciation(
+            wav_bytes=wav_bytes,
+            reference_text=ref,
+            language=body.language,
+            provider=body.provider,
+        )
+    except pronunciation.PronunciationConfigError as exc:
+        raise HTTPException(status_code=503, detail=str(exc)) from exc
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    except pronunciation.PronunciationServiceError as exc:
+        raise HTTPException(status_code=exc.status_code, detail=str(exc)) from exc
+
+    profile_id = get_profile_id(request)
+    saved = db.create_pronunciation_attempt(
+        profile_id=profile_id,
+        level_id=body.level_id,
+        book=body.book,
+        page=body.page,
+        reference_text=ref,
+        transcript=result.get("transcript", ""),
+        language=result.get("language", "en-GB"),
+        overall_score=result.get("overall_score", 0.0),
+        accuracy_score=result.get("accuracy_score", 0.0),
+        fluency_score=result.get("fluency_score", 0.0),
+        completeness_score=result.get("completeness_score", 0.0),
+        prosody_score=result.get("prosody_score"),
+        words=result.get("words", []),
+        provider=result.get("provider", "azure"),
+        duration_ms=body.duration_ms,
+        pin_id=body.pin_id,
+    )
+    return saved
+
+
+@app.get("/api/pronunciation/history")
+def pronunciation_history(
+    request: Request,
+    level_id: str | None = None,
+    book: str | None = None,
+    page: int | None = None,
+    limit: int = 30,
+) -> dict:
+    if level_id and book:
+        _validate_target(level_id, book)
+    profile_id = get_profile_id(request)
+    attempts = db.list_pronunciation_attempts(
+        profile_id=profile_id,
+        level_id=level_id,
+        book=book,
+        page=page,
+        limit=limit,
+    )
+    return {"attempts": attempts}
+

@@ -737,7 +737,8 @@ export class PageAnnotations {
       const badge = document.createElement("button");
       badge.type = "button";
       const pinKind = pin.media_type === "video" ? "pin-video"
-        : pin.media_type === "jump" ? "pin-jump" : "pin-audio";
+        : pin.media_type === "jump" ? "pin-jump"
+        : pin.media_type === "speak" ? "pin-speak" : "pin-audio";
       badge.className = "pin-badge " + pinKind;
       badge.style.left = (pos.x * 100) + "%";
       badge.style.top = (pos.y * 100) + "%";
@@ -745,6 +746,8 @@ export class PageAnnotations {
       if (pin.media_type === "audio") {
         badge.dataset.mediaId = pin.media_id;
         badge.title = "Play from start · Space pauses or resumes the active recording";
+      } else if (pin.media_type === "speak") {
+        badge.title = "Practice pronunciation with AI";
       }
       badge.dataset.mediaType = pin.media_type || "";
       badge.dataset.type = pin.media_type || "";
@@ -752,7 +755,8 @@ export class PageAnnotations {
       const label = document.createElement("span");
       label.className = "pin-label";
       const prefix = pin.media_type === "audio" ? "▶ "
-        : pin.media_type === "video" ? "🎬 " : "";
+        : pin.media_type === "video" ? "🎬 "
+        : pin.media_type === "speak" ? "🎙️ " : "";
       label.textContent = prefix + (pin.label || "");
       badge.appendChild(label);
 
