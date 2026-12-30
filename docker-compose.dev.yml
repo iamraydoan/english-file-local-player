@@ -1,0 +1,5 @@
+services:
+  english-file-player:
+    build:
+      context: .
+      dockerfile: Dockerfile

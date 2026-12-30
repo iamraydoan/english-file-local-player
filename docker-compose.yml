@@ -1,8 +1,6 @@
 services:
   english-file-player:
-    build:
-      context: .
-      dockerfile: Dockerfile
+    image: ghcr.io/iamraydoan/english-file-local-player:${EF_IMAGE_TAG:-latest}
     container_name: english-file-player
     restart: unless-stopped
     ports:
