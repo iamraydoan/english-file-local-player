@@ -1167,6 +1167,7 @@ function renderPages(direction = 1) {
       onDirty: () => { activeAnno = anno; },
     });
     anno.setDrawing(true);
+    wrap.__anno = anno;
     annos.push(anno);
 
     const tlayer = new TextBoxLayer(wrap, {
@@ -1381,6 +1382,7 @@ function setPdfTextSelection(enabled) {
     setTool("cursor");
     status("Drag to select page text, then press Ctrl+C.");
   } else {
+    hideSpeakSelectionPopover();
     const selection = document.getSelection();
     if (selection?.anchorNode?.parentElement?.closest(".pdf-page-text")) selection.removeAllRanges();
     status("");
@@ -1423,6 +1425,16 @@ async function onPinActivate(pin, event) {
   // stops propagation on pointerdown, so no stroke/text box is created).
   if (pin.media_type === "jump") {
     jumpToPinPage(pin, event);
+    return;
+  }
+  if (pin.media_type === "speak") {
+    openPronunciationModal({
+      levelId: pin.level_id || state.levelId,
+      book: pin.book || state.book,
+      page: pin.page || state.page,
+      pin,
+      initialText: pin.media_id || "",
+    });
     return;
   }
   if (pin.media_type === "audio") {
@@ -2406,6 +2418,20 @@ function formatTranscriptInline(raw) {
   ));
 }
 
+function cleanSpeakText(raw) {
+  return String(raw || "")
+    .replace(/\/[^/\s]{1,60}\//g, " ")
+    .replace(/\([^()]{1,60}\)/g, " ")
+    .replace(/\s+/g, " ")
+    .trim();
+}
+
+function speakBtnHtml(raw) {
+  const cleaned = cleanSpeakText(raw);
+  if (cleaned.length < 2) return "";
+  return `<button type="button" class="tr-speak-btn" data-speak="${escapeHtml(cleaned)}" title="Practice pronunciation">🎙️</button>`;
+}
+
 export function formatTranscriptHtml(text) {
   if (!text) return "";
   const out = [];
@@ -2426,7 +2452,7 @@ export function formatTranscriptHtml(text) {
     if (sp) {
       out.push('<div class="tr-line tr-speaker-line"><span class="tr-speaker">' +
         escapeHtml(sp.name) + '</span><span class="tr-text">' +
-        formatTranscriptInline(sp.rest) + '</span></div>');
+        formatTranscriptInline(sp.rest) + '</span>' + speakBtnHtml(sp.rest) + '</div>');
       continue;
     }
 
@@ -2434,12 +2460,13 @@ export function formatTranscriptHtml(text) {
     m = line.match(/^(\d{1,2})[\.\)]?\s+(.+)$/);
     if (m) {
       out.push('<div class="tr-line tr-num-line"><span class="tr-num">' + m[1] +
-        '</span><span class="tr-text">' + formatTranscriptInline(m[2]) + '</span></div>');
+        '</span><span class="tr-text">' + formatTranscriptInline(m[2]) + '</span>' +
+        speakBtnHtml(m[2]) + '</div>');
       continue;
     }
 
     out.push('<div class="tr-line"><span class="tr-text">' +
-      formatTranscriptInline(line) + '</span></div>');
+      formatTranscriptInline(line) + '</span>' + speakBtnHtml(line) + '</div>');
   }
   return out.join("");
 }
@@ -3761,9 +3788,140 @@ function wireEvents() {
       : null, status);
   vocabulary = createVocabulary($("vocabulary-modal"), status);
   on($("vocabulary-btn"), "click", () => vocabulary.open(window.getSelection()?.toString()));
+let speakSelPop = null;
+let speakSelCtx = null;
+
+function ensureSpeakSelectionPopover() {
+  if (speakSelPop) return speakSelPop;
+  const pop = document.createElement("div");
+  pop.id = "speak-sel-pop";
+  pop.className = "speak-sel-pop hidden";
+  pop.innerHTML = `
+    <button type="button" class="speak-sel-btn" data-action="speak">🎙️ Speak</button>
+    <button type="button" class="speak-sel-btn" data-action="pin">📌 Pin Speak</button>
+  `;
+  pop.addEventListener("mousedown", (e) => e.preventDefault());
+  pop.addEventListener("click", async (e) => {
+    const btn = e.target.closest?.(".speak-sel-btn");
+    if (!btn || !speakSelCtx) return;
+    const { text, wrap, rect } = speakSelCtx;
+    const action = btn.dataset.action;
+    hideSpeakSelectionPopover();
+
+    if (action === "speak") {
+      pauseOtherMedia(null);
+      openPronunciationModal({
+        levelId: state.levelId,
+        book: state.book,
+        page: Number(wrap.dataset.page) || state.page,
+        pin: null,
+        initialText: text,
+      });
+      return;
+    }
+
+    if (action === "pin" && wrap.__anno) {
+      const anno = wrap.__anno;
+      const wrapRect = wrap.getBoundingClientRect();
+      if (!wrapRect.width || !wrapRect.height) return;
+      const x = clamp((rect.left - wrapRect.left) / wrapRect.width, 0.02, 0.94);
+      const y = clamp((rect.top - wrapRect.top) / wrapRect.height, 0.02, 0.94);
+      const page = Number(wrap.dataset.page);
+      try {
+        const res = await anno.request("/api/pins", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({
+            level_id: anno.levelId,
+            book: anno.book,
+            page,
+            x,
+            y,
+            media_type: "speak",
+            media_id: text,
+            label: "Speak",
+          }),
+        });
+        if (!res.ok) throw new Error();
+        anno.addPin(await res.json());
+        window.getSelection()?.removeAllRanges();
+        status("Pin [Speak] placed.");
+      } catch {
+        status("Could not save this marker. Check the connection and try again.");
+      }
+    }
+  });
+  document.body.appendChild(pop);
+  speakSelPop = pop;
+  return pop;
+}
+
+function hideSpeakSelectionPopover() {
+  speakSelCtx = null;
+  if (speakSelPop) speakSelPop.classList.add("hidden");
+}
+
+function updateSpeakSelectionPopover() {
+  if (!selectingPdfText) { hideSpeakSelectionPopover(); return; }
+  const sel = window.getSelection();
+  if (!sel || sel.isCollapsed || !sel.rangeCount) { hideSpeakSelectionPopover(); return; }
+  const text = cleanSpeakText(sel.toString());
+  if (text.length < 2) { hideSpeakSelectionPopover(); return; }
+  const anchorEl = sel.anchorNode?.nodeType === 3 ? sel.anchorNode.parentElement : sel.anchorNode;
+  const textLayer = anchorEl?.closest?.(".pdf-page-text");
+  const wrap = textLayer?.closest?.(".page-wrap");
+  if (!wrap) { hideSpeakSelectionPopover(); return; }
+
+  const rect = sel.getRangeAt(0).getBoundingClientRect();
+  if (!rect.width && !rect.height) { hideSpeakSelectionPopover(); return; }
+
+  const pop = ensureSpeakSelectionPopover();
+  const pinBtn = pop.querySelector('[data-action="pin"]');
+  if (pinBtn) pinBtn.classList.toggle("hidden", !wrap.__anno);
+
+  speakSelCtx = { text, wrap, rect };
+  pop.classList.remove("hidden");
+
+  const popW = pop.offsetWidth || 210;
+  const popH = pop.offsetHeight || 36;
+  const left = clamp(rect.left + rect.width / 2 - popW / 2, 8, Math.max(8, window.innerWidth - popW - 8));
+  const top = rect.top > popH + 14 ? rect.top - popH - 8 : Math.min(window.innerHeight - popH - 8, rect.bottom + 8);
+  pop.style.left = `${Math.round(left)}px`;
+  pop.style.top = `${Math.round(top)}px`;
+}
+
+  on(document, "pointerup", () => {
+    if (selectingPdfText) setTimeout(updateSpeakSelectionPopover, 0);
+  });
+  on(document, "keyup", () => {
+    if (selectingPdfText) setTimeout(updateSpeakSelectionPopover, 0);
+  });
+  on(document, "selectionchange", () => {
+    if (!selectingPdfText) return;
+    const sel = window.getSelection();
+    if (!sel || sel.isCollapsed) hideSpeakSelectionPopover();
+  });
+  on(el.viewer, "scroll", hideSpeakSelectionPopover);
+
   on($("speak-pin-btn"), "click", () => {
     const selected = String(window.getSelection()?.toString() || "").trim();
     startPinPlacement("speak", selected, "Speak");
+  });
+  on(document, "click", (e) => {
+    const btn = e.target.closest?.(".tr-speak-btn");
+    if (!btn) return;
+    e.preventDefault();
+    e.stopPropagation();
+    const text = btn.dataset.speak || "";
+    if (!text) return;
+    pauseOtherMedia(null);
+    openPronunciationModal({
+      levelId: state.levelId,
+      book: state.book,
+      page: state.page,
+      pin: null,
+      initialText: text,
+    });
   });
   const studyActions = {
     status,
