@@ -1,0 +1,32 @@
+{
+  "name": "English File Local Player",
+  "build": {
+    "dockerfile": "../Dockerfile",
+    "context": ".."
+  },
+  "workspaceFolder": "/app",
+  "workspaceMount": "source=${localWorkspaceFolder},target=/app,type=bind",
+  "forwardPorts": [8765],
+  "portsAttributes": {
+    "8765": {
+      "label": "English File Local Player",
+      "onAutoForward": "notify"
+    }
+  },
+  "containerEnv": {
+    "EF_DATA_DIR": "/app/data",
+    "EF_PRONUNCIATION_PROVIDER": "auto"
+  },
+  "postCreateCommand": "pip install --no-cache-dir -r requirements-test.txt",
+  "customizations": {
+    "vscode": {
+      "extensions": [
+        "ms-python.python",
+        "ms-python.debugpy"
+      ],
+      "settings": {
+        "python.defaultInterpreterPath": "/usr/local/bin/python"
+      }
+    }
+  }
+}

@@ -75,6 +75,140 @@ def clean_readable_text(text):
     return "\n".join(cleaned)
 
 
+# Hardcoded fixes for known publisher PDF/VTT layout glitches (applied first).
+_SPEAKER_TEXT_FIXES = (
+    # ef5e_int_pe1_2_video: Izzy's turn glued onto Carla's line in source PDF/VTT.
+    (re.compile(r"(?<=\S)\s+(Izzy:)"), r"\n\1"),
+)
+
+_SPEAKER_WORDS = {
+    "interviewer", "presenter", "woman", "man", "narrator", "announcer",
+    "host", "hostess", "teacher", "student", "guide", "customer", "waiter",
+    "waitress", "receptionist", "doctor", "passenger", "driver", "officer",
+    "speaker", "voice", "shop", "assistant", "reporter", "journalist",
+    "male", "female", "barista",
+}
+_LEGEND_PAIR_RE = re.compile(r"([A-Za-z][A-Za-z0-9]{0,9})\s*=")
+_SEP_SPEAKER_RE = re.compile(
+    r"^(\d{1,2}[\.\)]?(?:\t|\s+))?"
+    r"([A-Za-z][A-Za-z0-9'’-]*(?:\s*(?:&|and)\s*[A-Za-z][A-Za-z0-9'’-]*|\s+[A-Za-z][A-Za-z0-9'’-]*){0,1})"
+    r"(?:[\t\u2000-\u200a\u202f\u205f\u3000]+|\s{2,})(.+)$"
+)
+_LEGEND_ONLY_RE = re.compile(
+    r"^(\d{1,2}[\.\)]?\s+)?([A-Za-z][A-Za-z0-9]{0,9})\s+(.+)$"
+)
+_SENTENCE_END_RE = re.compile(r"[.?!…\"”\u2019]$")
+
+
+def _is_valid_speaker_token(spk, legend_speakers):
+    return (
+        spk in legend_speakers
+        or "&" in spk
+        or spk == "Js"
+        or (len(spk) == 1 and "A" <= spk <= "Z" and spk not in ("G", "V", "P", "I"))
+        or bool(re.fullmatch(r"[A-Z][0-9]", spk))
+        or bool(re.fullmatch(r"Speaker\s+(?:\d{1,2}|[A-Z])", spk))
+        or spk.lower() in _SPEAKER_WORDS
+    )
+
+
+def normalize_speaker_ensp(text):
+    """Convert PDF speaker separators (en-space/tab/2+ spaces) to ``Speaker: text``.
+
+    Handles optional leading exercise numbers (``1 A ...``), standalone speaker
+    lines (``P\\nOur first caller...``), and guards against misclassifying the
+    English pronoun ``I`` on wrapped dialogue lines.
+    """
+    if not text:
+        return text
+
+    s_all = str(text)
+    for pat, repl in _SPEAKER_TEXT_FIXES:
+        s_all = pat.sub(repl, s_all)
+
+    legend_speakers = set()
+    out = []
+    pending_speaker = None
+    prev_ended_sentence = True
+
+    for raw in s_all.splitlines():
+        s = raw.strip()
+        if not s:
+            if pending_speaker:
+                out.append(pending_speaker)
+                pending_speaker = None
+            out.append(raw)
+            prev_ended_sentence = True
+            continue
+
+        if "=" in s and re.match(r"^[A-Za-z][A-Za-z0-9]{0,9}\s*=", s):
+            if pending_speaker:
+                out.append(pending_speaker)
+                pending_speaker = None
+            for tok in _LEGEND_PAIR_RE.findall(s):
+                legend_speakers.add(tok)
+            out.append(raw)
+            prev_ended_sentence = True
+            continue
+
+        if pending_speaker:
+            out.append(f"{pending_speaker}: {s}")
+            pending_speaker = None
+            prev_ended_sentence = bool(_SENTENCE_END_RE.search(s))
+            continue
+
+        # Standalone speaker token on its own line (e.g. "P\nOur first caller...")
+        if s in legend_speakers and ":" not in s:
+            pending_speaker = s
+            continue
+
+        m = _SEP_SPEAKER_RE.match(s)
+        if m:
+            prefix = m.group(1) or ""
+            spk, rest = m.group(2).strip(), m.group(3).lstrip()
+            # Guard matching-answer lists ("1 A 2 E ...", "1 B ...", "2 D ...")
+            # and lowercase stress items ("A the"). When a leading number is present
+            # with a single-letter token, require an explicit legend speaker.
+            if len(spk) == 1 and (
+                (prefix and spk not in legend_speakers)
+                or re.match(r"^\d+\s+[A-Z]\b", rest)
+                or (rest and rest[0].islower() and " " not in rest)
+            ):
+                out.append(raw)
+                prev_ended_sentence = bool(_SENTENCE_END_RE.search(s))
+                continue
+            if _is_valid_speaker_token(spk, legend_speakers):
+                if prefix:
+                    prefix = re.sub(r"\s+", " ", prefix)
+                out.append(f"{prefix}{spk}: {rest}")
+                prev_ended_sentence = bool(_SENTENCE_END_RE.search(rest))
+                continue
+
+        if legend_speakers:
+            m2 = _LEGEND_ONLY_RE.match(s)
+            if m2:
+                prefix = m2.group(1) or ""
+                spk, rest = m2.group(2), m2.group(3).lstrip()
+                if spk in legend_speakers:
+                    # Guard pronoun "I" when wrapped mid-sentence with a single space.
+                    if spk == "I" and not (rest and rest[0].isupper() and prev_ended_sentence):
+                        out.append(raw)
+                        prev_ended_sentence = bool(_SENTENCE_END_RE.search(s))
+                        continue
+                    if prefix:
+                        prefix = re.sub(r"\s+", " ", prefix)
+                    out.append(f"{prefix}{spk}: {rest}")
+                    prev_ended_sentence = bool(_SENTENCE_END_RE.search(rest))
+                    continue
+
+        out.append(raw)
+        prev_ended_sentence = bool(_SENTENCE_END_RE.search(s))
+
+    if pending_speaker:
+        out.append(pending_speaker)
+    return "\n".join(out)
+
+
 def find_bad_chars(text):
     """Return the sorted set of offending code points left in ``text``.
 

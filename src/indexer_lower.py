@@ -64,7 +64,7 @@ import fitz  # noqa: E402
 
 try:  # works with `python -m src.indexer_lower`
     from .config import MANIFESTS_DIR
-    from .textutil import clean_readable_text
+    from .textutil import clean_readable_text, normalize_speaker_ensp
     from . import pdf_renderer
     from .tg_answer_keys import extract_unit_answers
     from .grammar_bank_keys import (
@@ -74,7 +74,7 @@ try:  # works with `python -m src.indexer_lower`
     )
 except ImportError:  # pragma: no cover - fallback for direct execution
     from config import MANIFESTS_DIR
-    from textutil import clean_readable_text
+    from textutil import clean_readable_text, normalize_speaker_ensp
     import pdf_renderer  # type: ignore
     from tg_answer_keys import extract_unit_answers  # type: ignore
     from grammar_bank_keys import (  # type: ignore
@@ -316,7 +316,8 @@ def extract_tg_scripts(tg_path):
 
     out = {}
     for label, entry in blocks.items():
-        text = clean_readable_text("\n".join(entry["lines"]).strip())
+        raw_txt = normalize_speaker_ensp("\n".join(entry["lines"]).strip())
+        text = clean_readable_text(raw_txt)
         out[label] = {"unit_id": entry["unit_id"], "transcript": text or None}
     return out
 

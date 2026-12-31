@@ -1842,6 +1842,8 @@ def pronunciation_assess(body: PronunciationAssessBody, request: Request) -> dic
         duration_ms=body.duration_ms,
         pin_id=body.pin_id,
     )
+    saved["fluency_details"] = result.get("fluency_details")
+    saved["intonation_details"] = result.get("intonation_details")
     return saved
 
 

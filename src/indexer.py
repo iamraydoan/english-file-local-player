@@ -33,7 +33,7 @@ import fitz  # PyMuPDF 2.x alias
 try:  # works with `python -m src.indexer`
     from . import config
     from .config import LIBRARY_LOCK, MANIFESTS_DIR, get_source_root
-    from .textutil import clean_readable_text
+    from .textutil import clean_readable_text, normalize_speaker_ensp
     from . import pdf_renderer
     from .tg_answer_keys import extract_unit_answers
     from .grammar_bank_keys import (
@@ -44,7 +44,7 @@ try:  # works with `python -m src.indexer`
 except ImportError:  # pragma: no cover - fallback for direct execution
     import config  # type: ignore
     from config import LIBRARY_LOCK, MANIFESTS_DIR, get_source_root  # type: ignore
-    from textutil import clean_readable_text  # type: ignore
+    from textutil import clean_readable_text, normalize_speaker_ensp  # type: ignore
     import pdf_renderer  # type: ignore
     from tg_answer_keys import extract_unit_answers  # type: ignore
     from grammar_bank_keys import (  # type: ignore
@@ -303,7 +303,7 @@ def parse_script_pdf(pdf_path):
     for uid, u in units.items():
         tracks = []
         for t in u["tracks"]:
-            txt = "\n".join(t["lines"]).strip()
+            txt = normalize_speaker_ensp("\n".join(t["lines"]).strip())
             tracks.append(
                 {"label": t["label"], "unit_id": uid, "transcript": txt or None}
             )
@@ -311,7 +311,7 @@ def parse_script_pdf(pdf_path):
 
     orphan = []
     for t in orphan_tracks:
-        txt = "\n".join(t["lines"]).strip()
+        txt = normalize_speaker_ensp("\n".join(t["lines"]).strip())
         orphan.append({"label": t["label"], "unit_id": None, "transcript": txt or None})
     return parsed, orphan
 
@@ -625,7 +625,7 @@ def parse_video_scripts_pdf(pdf_path):
                 i += 1
             if _VID_MAIN_RE.match(merged):
                 if cur_main is not None and (cur_lines or cur_sub):
-                    sections.append((cur_main, cur_sub, clean_readable_text("\n".join(cur_lines).strip())))
+                    sections.append((cur_main, cur_sub, clean_readable_text(normalize_speaker_ensp("\n".join(cur_lines).strip()))))
                 cur_main, cur_sub, cur_lines = merged, None, []
                 i += 1
                 continue
@@ -646,7 +646,7 @@ def parse_video_scripts_pdf(pdf_path):
             cur_uid = cur_mm.group(1).upper() if cur_mm and cur_mm.group(1) else None
             inferred = _MISSING_PDF_MAIN_HEADERS.get((cur_uid, txt))
             if inferred:
-                sections.append((cur_main, cur_sub, clean_readable_text("\n".join(cur_lines).strip())))
+                sections.append((cur_main, cur_sub, clean_readable_text(normalize_speaker_ensp("\n".join(cur_lines).strip()))))
                 cur_main, cur_sub, cur_lines = inferred, txt, []
                 i += 1
                 continue
@@ -667,7 +667,7 @@ def parse_video_scripts_pdf(pdf_path):
 
         if is_sub:
             if cur_lines:
-                sections.append((cur_main, cur_sub, clean_readable_text("\n".join(cur_lines).strip())))
+                sections.append((cur_main, cur_sub, clean_readable_text(normalize_speaker_ensp("\n".join(cur_lines).strip()))))
                 cur_lines = []
             cur_sub = txt
         else:
@@ -680,7 +680,7 @@ def parse_video_scripts_pdf(pdf_path):
         i += 1
 
     if cur_main is not None and (cur_lines or cur_sub):
-        sections.append((cur_main, cur_sub, clean_readable_text("\n".join(cur_lines).strip())))
+        sections.append((cur_main, cur_sub, clean_readable_text(normalize_speaker_ensp("\n".join(cur_lines).strip()))))
     return [(m, s, b) for m, s, b in sections if b]
 
 
@@ -1401,7 +1401,32 @@ def describe_unrecognized_folder(selected_path) -> str:
     )
 
 
+def default_scripts_path() -> Path:
+    return Path(__file__).resolve().parent / "default_scripts.json"
+
+
+def _apply_default_scripts(manifest: dict) -> dict:
+    """Override transcripts with curated entries from ``src/default_scripts.json``."""
+    path = default_scripts_path()
+    if not path.exists():
+        return manifest
+    try:
+        data = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return manifest
+    overrides = data.get(manifest.get("level_id")) if isinstance(data, dict) else None
+    if not isinstance(overrides, dict) or not overrides:
+        return manifest
+    for key in ("audio", "video"):
+        for item in manifest.get(key) or []:
+            item_id = item.get("id")
+            if item_id in overrides and isinstance(overrides[item_id], str):
+                item["transcript"] = overrides[item_id]
+    return manifest
+
+
 def _write_manifest(manifest, manifests_dir=None):
+    _apply_default_scripts(manifest)
     target_dir = Path(manifests_dir) if manifests_dir is not None else Path(MANIFESTS_DIR)
     os.makedirs(str(target_dir), exist_ok=True)
     out_path = str(target_dir / (manifest["level_id"] + ".json"))

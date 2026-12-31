@@ -2386,9 +2386,9 @@ function isSpeakerToken(tok) {
   return SPEAKER_WORDS.has(tok.toLowerCase());
 }
 
-function matchSpeaker(line) {
+function matchSpeaker(line, legendSpeakers = null) {
   // Colon form: "Interviewer: text" or proper names "Aasmah Mir: text"
-  let m = line.match(/^([A-Za-z][A-Za-z0-9'’-]*(?:\s+[A-Za-z][A-Za-z0-9'’-]*)?):\s*(.+)$/);
+  let m = line.match(/^([A-Za-z][A-Za-z0-9'’-]*(?:\s+[A-Za-z0-9][A-Za-z0-9'’-]*)?):\s*(.+)$/);
   if (m) {
     const words = m[1].trim().split(/\s+/);
     if (words.every((w) => isSpeakerToken(w) || SPEAKER_WORDS.has(w.toLowerCase()))) {
@@ -2401,10 +2401,23 @@ function matchSpeaker(line) {
     ) {
       return { name: m[1].trim(), rest: m[2] };
     }
+    if (
+      words.length === 2
+      && /^\d{1,2}$/.test(words[1])
+      && /^[A-Z][a-zA-Z'’-]*$/.test(words[0])
+      && !NON_SPEAKER_COLON_WORDS.has(words[0].toLowerCase())
+    ) {
+      return { name: m[1].trim(), rest: m[2] };
+    }
   }
-  // Token form: "J1  text", "A text", "Woman  text"
-  m = line.match(/^([A-Za-z][A-Za-z0-9]*)\s+(.+)$/);
-  if (m && isSpeakerToken(m[1])) return { name: m[1], rest: m[2] };
+  // Token form: "J1  text", "A  text", "Woman  text"
+  // Avoid treating English pronouns/articles ("I am...", "A cappuccino...") as speakers
+  // when separated by only a single space, unless explicitly declared in the speaker legend.
+  m = line.match(/^([A-Za-z][A-Za-z0-9]*)(\s+)(.+)$/);
+  if (m && isSpeakerToken(m[1])) {
+    if ((m[1] === "I" || m[1] === "A") && m[2].length < 2 && !legendSpeakers?.has(m[1])) return null;
+    return { name: m[1], rest: m[3] };
+  }
   return null;
 }
 
@@ -2435,6 +2448,7 @@ function speakBtnHtml(raw) {
 export function formatTranscriptHtml(text) {
   if (!text) return "";
   const out = [];
+  const legendSpeakers = new Set();
   for (const rawLine of String(text).split(/\r?\n/)) {
     const line = rawLine.replace(/\s+$/, "");
     if (!line.trim()) { out.push('<div class="tr-gap"></div>'); continue; }
@@ -2442,13 +2456,17 @@ export function formatTranscriptHtml(text) {
     // Speaker legend, e.g. "J = journalist, C = Cindy"
     let m = line.match(/^([A-Za-z][A-Za-z0-9]{0,9})\s*=\s*(.+)$/);
     if (m) {
+      for (const pair of line.split(",")) {
+        const lm = pair.trim().match(/^([A-Za-z][A-Za-z0-9]{0,9})\s*=/);
+        if (lm) legendSpeakers.add(lm[1]);
+      }
       out.push('<div class="tr-legend"><span class="tr-speaker">' + escapeHtml(m[1]) +
         '</span><span class="tr-eq"> = </span><span class="tr-names">' +
         formatTranscriptInline(m[2]) + '</span></div>');
       continue;
     }
 
-    const sp = matchSpeaker(line);
+    const sp = matchSpeaker(line, legendSpeakers);
     if (sp) {
       out.push('<div class="tr-line tr-speaker-line"><span class="tr-speaker">' +
         escapeHtml(sp.name) + '</span><span class="tr-text">' +
@@ -3907,7 +3925,7 @@ function updateSpeakSelectionPopover() {
     const selected = String(window.getSelection()?.toString() || "").trim();
     startPinPlacement("speak", selected, "Speak");
   });
-  on(document, "click", (e) => {
+  document.addEventListener("click", (e) => {
     const btn = e.target.closest?.(".tr-speak-btn");
     if (!btn) return;
     e.preventDefault();
@@ -3922,7 +3940,7 @@ function updateSpeakSelectionPopover() {
       pin: null,
       initialText: text,
     });
-  });
+  }, true);
   const studyActions = {
     status,
     printedPage: pdfToBookPage,

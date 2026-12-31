@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import base64
 import importlib.util
+import io
 import json
 import os
 import tempfile
@@ -11,6 +12,8 @@ import threading
 import urllib.error
 import urllib.parse
 import urllib.request
+import wave
+from pathlib import Path
 
 
 class PronunciationConfigError(Exception):
@@ -27,6 +30,11 @@ class PronunciationServiceError(Exception):
 
 _PRONUNCIADA_LOCK = threading.Lock()
 _PRONUNCIADA_SCORERS: dict[str, object] = {}
+
+_SILERO_LOCK = threading.Lock()
+_SILERO_SESSION = None
+_SILERO_URL = "https://github.com/snakers4/silero-vad/raw/master/src/silero_vad/data/silero_vad.onnx"
+_SILERO_MODEL_PATH = Path(__file__).resolve().parent / "models" / "silero_vad.onnx"
 
 
 def is_pronunciada_installed() -> bool:
@@ -120,6 +128,8 @@ def parse_azure_response(data: dict) -> dict:
             "word": w.get("Word") or "",
             "accuracy": float(wpa.get("AccuracyScore", 0.0)),
             "error_type": wpa.get("ErrorType") or "None",
+            "offset_ms": round(float(w["Offset"]) / 10_000.0, 1) if w.get("Offset") is not None else None,
+            "duration_ms": round(float(w["Duration"]) / 10_000.0, 1) if w.get("Duration") is not None else None,
             "phonemes": phonemes_out,
         })
 
@@ -206,12 +216,219 @@ def _get_pronunciada_scorer(lang_code: str):
         return scorer
 
 
+def _get_silero_session():
+    global _SILERO_SESSION
+    with _SILERO_LOCK:
+        if _SILERO_SESSION is not None:
+            return _SILERO_SESSION
+        import onnxruntime as ort
+
+        model_path = _SILERO_MODEL_PATH
+        if not model_path.exists():
+            model_path.parent.mkdir(parents=True, exist_ok=True)
+            urllib.request.urlretrieve(_SILERO_URL, str(model_path))
+        _SILERO_SESSION = ort.InferenceSession(
+            str(model_path),
+            providers=["CPUExecutionProvider"],
+        )
+        return _SILERO_SESSION
+
+
+def trim_wav_silence(
+    wav_bytes: bytes,
+    threshold: float = 0.45,
+    pad_ms: int = 240,
+) -> bytes:
+    """Trim leading and trailing non-speech from a 16kHz mono PCM WAV using Silero VAD.
+
+    Raises ValueError if the recording contains no detectable speech so silent
+    or noise-only clips do not waste Azure Speech quota. Unrecognized or
+    non-16kHz PCM WAV payloads are returned unchanged.
+    """
+    try:
+        import numpy as np
+        sess = _get_silero_session()
+    except Exception:
+        return wav_bytes
+
+    try:
+        with wave.open(io.BytesIO(wav_bytes), "rb") as wf:
+            nchannels = wf.getnchannels()
+            sampwidth = wf.getsampwidth()
+            framerate = wf.getframerate()
+            pcm = wf.readframes(wf.getnframes())
+    except (wave.Error, EOFError):
+        return wav_bytes
+
+    if nchannels != 1 or sampwidth != 2 or framerate != 16000:
+        return wav_bytes
+
+    samples = np.frombuffer(pcm, dtype=np.int16).astype(np.float32) / 32768.0
+    chunk_size = 512
+    context_size = 64
+    if len(samples) < chunk_size * 2:
+        return wav_bytes
+
+    n_chunks = len(samples) // chunk_size
+    state = np.zeros((2, 1, 128), dtype=np.float32)
+    context = np.zeros(context_size, dtype=np.float32)
+    sr = np.array(16000, dtype=np.int64)
+
+    probs: list[float] = []
+    for i in range(n_chunks):
+        chunk = samples[i * chunk_size : (i + 1) * chunk_size]
+        inp = np.concatenate([context, chunk])[None, :]
+        out, state = sess.run(None, {"input": inp, "state": state, "sr": sr})
+        probs.append(float(out[0, 0]))
+        context = chunk[-context_size:]
+
+    flags = [p >= threshold for p in probs]
+    active = [
+        i
+        for i in range(n_chunks)
+        if sum(flags[max(0, i - 1) : min(n_chunks, i + 2)]) >= 2
+    ]
+    if not active:
+        raise ValueError("No speech detected. Check your microphone and try again.")
+
+    pad_chunks = max(0, (pad_ms * 16) // chunk_size)
+    start_sample = max(0, (active[0] - pad_chunks) * chunk_size)
+    end_sample = min(len(samples), (active[-1] + 1 + pad_chunks) * chunk_size)
+    trimmed_pcm = pcm[start_sample * 2 : end_sample * 2]
+
+    out_buf = io.BytesIO()
+    with wave.open(out_buf, "wb") as wf_out:
+        wf_out.setnchannels(nchannels)
+        wf_out.setsampwidth(sampwidth)
+        wf_out.setframerate(framerate)
+        wf_out.writeframes(trimmed_pcm)
+    return out_buf.getvalue()
+
+
+def _wav_duration_ms(wav_bytes: bytes) -> int:
+    try:
+        with wave.open(io.BytesIO(wav_bytes), "rb") as wf:
+            rate = wf.getframerate()
+            if rate > 0:
+                return int(round((wf.getnframes() / rate) * 1000))
+    except (wave.Error, EOFError):
+        pass
+    return 0
+
+
+def compute_pitch_metrics(wav_bytes: bytes) -> dict:
+    """Estimate F0 pitch contour (Hz) over voiced frames of a 16kHz mono PCM WAV."""
+    empty = {
+        "points": [],
+        "mean_hz": None,
+        "min_hz": None,
+        "max_hz": None,
+        "range_hz": None,
+        "label": "Unknown",
+    }
+    try:
+        import numpy as np
+
+        with wave.open(io.BytesIO(wav_bytes), "rb") as wf:
+            if wf.getnchannels() != 1 or wf.getsampwidth() != 2 or wf.getframerate() != 16000:
+                return empty
+            pcm = wf.readframes(wf.getnframes())
+    except (ImportError, wave.Error, EOFError):
+        return empty
+
+    samples = np.frombuffer(pcm, dtype=np.int16).astype(np.float32) / 32768.0
+    sr = 16000
+    win = int(0.04 * sr)   # 40 ms
+    hop = int(0.02 * sr)   # 20 ms
+    min_lag = int(sr / 350)
+    max_lag = int(sr / 70)
+    if len(samples) < win:
+        return empty
+
+    raw_points: list[dict] = []
+    voiced_hz: list[float] = []
+    for start in range(0, len(samples) - win + 1, hop):
+        frame = samples[start : start + win]
+        frame = frame - np.mean(frame)
+        rms = float(np.sqrt(np.mean(frame * frame)))
+        t_ms = int(round((start / sr) * 1000))
+        if rms < 0.015:
+            raw_points.append({"t_ms": t_ms, "hz": None})
+            continue
+
+        corr = np.correlate(frame, frame, mode="full")[win - 1 :]
+        if corr[0] <= 0:
+            raw_points.append({"t_ms": t_ms, "hz": None})
+            continue
+        norm_corr = corr / corr[0]
+        seg = norm_corr[min_lag : max_lag + 1]
+        peak_idx = int(np.argmax(seg))
+        peak_val = float(seg[peak_idx])
+        if peak_val < 0.45:
+            raw_points.append({"t_ms": t_ms, "hz": None})
+            continue
+
+        hz = round(sr / (min_lag + peak_idx), 1)
+        voiced_hz.append(hz)
+        raw_points.append({"t_ms": t_ms, "hz": hz})
+
+    if not voiced_hz:
+        return empty
+
+    step = max(1, len(raw_points) // 32)
+    points = raw_points[::step]
+    p10, p90 = float(np.percentile(voiced_hz, 10)), float(np.percentile(voiced_hz, 90))
+    range_hz = round(max(0.0, p90 - p10), 1)
+    mean_hz = round(float(np.mean(voiced_hz)), 1)
+    label = "Monotone" if range_hz < 25 else ("Natural" if range_hz <= 140 else "Expressive")
+    return {
+        "points": points,
+        "mean_hz": mean_hz,
+        "min_hz": round(min(voiced_hz), 1),
+        "max_hz": round(max(voiced_hz), 1),
+        "range_hz": range_hz,
+        "label": label,
+    }
+
+
+def compute_fluency_metrics(words: list[dict], wav_bytes: bytes) -> dict:
+    """Compute real Pace (WPM) and Hesitation/Pause counts from word timestamps."""
+    spoken = [w for w in (words or []) if w.get("error_type") != "Omission"]
+    timed = [w for w in spoken if w.get("offset_ms") is not None and w.get("duration_ms") is not None]
+
+    hesitations = 0
+    max_gap_ms = 0
+    if len(timed) >= 2:
+        for i in range(1, len(timed)):
+            prev_end = timed[i - 1]["offset_ms"] + timed[i - 1]["duration_ms"]
+            gap = round(timed[i]["offset_ms"] - prev_end)
+            if gap >= 350:
+                hesitations += 1
+                timed[i]["pause_before_ms"] = gap
+            if gap > max_gap_ms:
+                max_gap_ms = gap
+        span_ms = max(200.0, (timed[-1]["offset_ms"] + timed[-1]["duration_ms"]) - timed[0]["offset_ms"])
+    else:
+        span_ms = float(max(200, _wav_duration_ms(wav_bytes)))
+
+    wpm = int(round((len(spoken) / (span_ms / 60_000.0)))) if spoken and span_ms > 0 else 0
+    pace_label = "Slow" if wpm < 110 else ("Natural" if wpm <= 170 else "Fast")
+    return {
+        "wpm": wpm,
+        "pace_label": pace_label,
+        "hesitations": hesitations,
+        "max_gap_ms": max_gap_ms,
+        "speech_duration_ms": int(round(span_ms)),
+    }
+
+
 def _assess_azure(wav_bytes: bytes, ref: str, lang: str, timeout: float = 20.0) -> dict:
     cfg = get_azure_config()
     if not cfg["configured"]:
         raise PronunciationConfigError(
             "Azure Speech is not configured. Set EF_AZURE_SPEECH_KEY and EF_AZURE_SPEECH_REGION."
         )
+    wav_bytes = trim_wav_silence(wav_bytes)
 
     qs = urllib.parse.urlencode({"language": lang, "format": "detailed"})
     url = (
@@ -250,6 +467,8 @@ def _assess_azure(wav_bytes: bytes, ref: str, lang: str, timeout: float = 20.0) 
     result = parse_azure_response(parsed)
     result["language"] = lang
     result["provider"] = "azure"
+    result["fluency_details"] = compute_fluency_metrics(result.get("words") or [], wav_bytes)
+    result["intonation_details"] = compute_pitch_metrics(wav_bytes)
     return result
 
 
@@ -258,6 +477,7 @@ def _assess_pronunciada(wav_bytes: bytes, ref: str, lang: str) -> dict:
         raise PronunciationConfigError(
             "Pronunciada is not installed. Run `pip install pronunciada` or rebuild the Docker image."
         )
+    wav_bytes = trim_wav_silence(wav_bytes)
 
     short_lang = (lang.split("-")[0] or "en").lower()
     tmp_path = None
@@ -281,6 +501,8 @@ def _assess_pronunciada(wav_bytes: bytes, ref: str, lang: str) -> dict:
     result = parse_pronunciada_result(raw_res)
     result["language"] = lang
     result["provider"] = "pronunciada"
+    result["fluency_details"] = compute_fluency_metrics(result.get("words") or [], wav_bytes)
+    result["intonation_details"] = compute_pitch_metrics(wav_bytes)
     return result
 
 
